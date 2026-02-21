@@ -101,6 +101,7 @@ typedef enum {
     TEST_SOURCE,
     DEVICE_SOURCE,
     RTSP_SOURCE,
+    UDP_SOURCE,
 } SampleSourceType;
 
 typedef struct __SampleStreamingSession SampleStreamingSession;

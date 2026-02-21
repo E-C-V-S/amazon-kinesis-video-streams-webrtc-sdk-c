@@ -6,6 +6,11 @@ extern PSampleConfiguration gSampleConfiguration;
 // #define VERBOSE
 
 GstElement* senderPipeline = NULL;
+static UINT16 gUdpSrcPort = 5000;       // Default UDP source port (video)
+static UINT16 gUdpSrcAudioPort = 5002;  // Default UDP source port (audio)
+static UINT32 gUdpSrcWidth = 640;       // Default UDP source width
+static UINT32 gUdpSrcHeight = 640;      // Default UDP source height
+static UINT32 gUdpSrcFps = 15;          // Default UDP source framerate
 
 GstFlowReturn on_new_sample(GstElement* sink, gpointer data, UINT64 trackid)
 {
@@ -100,10 +105,16 @@ GstFlowReturn on_new_sample(GstElement* sink, gpointer data, UINT64 trackid)
                         MUTEX_UNLOCK(pSampleStreamingSession->twccMetadata.updateLock);
                     }
                 }
+                UINT64 videoFrameDuration = SAMPLE_VIDEO_FRAME_DURATION; // default assumes video fps is 25
+                if (pSampleConfiguration->srcType == UDP_SOURCE && gUdpSrcFps > 0) {
+                    // In UDP mode, the source fps can be configured via CLI.
+                    videoFrameDuration = HUNDREDS_OF_NANOS_IN_A_SECOND / (UINT64) gUdpSrcFps;
+                }
+
                 pRtcRtpTransceiver = pSampleStreamingSession->pVideoRtcRtpTransceiver;
                 frame.presentationTs = pSampleStreamingSession->videoTimestamp;
                 frame.decodingTs = frame.presentationTs;
-                pSampleStreamingSession->videoTimestamp += SAMPLE_VIDEO_FRAME_DURATION; // assume video fps is 25
+                pSampleStreamingSession->videoTimestamp += videoFrameDuration;
             }
             status = writeFrame(pRtcRtpTransceiver, &frame);
             if (status != STATUS_SRTP_NOT_READY_YET && status != STATUS_SUCCESS) {
@@ -209,7 +220,7 @@ PVOID sendGstreamerAudioVideo(PVOID args)
                 }
                 case DEVICE_SOURCE: {
                     senderPipeline = gst_parse_launch(
-                        "autovideosrc ! queue ! videoconvert ! video/x-raw,width=1280,height=720,framerate=25/1 ! "
+                        "avfvideosrc device-index=0 ! queue ! videoconvert ! video/x-raw,width=1280,height=720,framerate=30/1 ! "
                         "x264enc name=sampleVideoEncoder bframes=0 speed-preset=veryfast bitrate=512 byte-stream=TRUE tune=zerolatency ! "
                         "video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! "
                         " appsink sync=TRUE "
@@ -233,6 +244,30 @@ PVOID sendGstreamerAudioVideo(PVOID args)
                     }
                     senderPipeline = gst_parse_launch(rtspPipeLineBuffer, &error);
 
+                    break;
+                }
+                case UDP_SOURCE: {
+                    /*
+                     * Receive RTP H.264 over UDP and depayload into raw H.264 frames.
+                     * Same pipeline as the original working version, but with
+                     * the UDP port taken from gUdpSrcPort instead of hard-coded.
+                     */
+                    CHAR udpPipelineBuffer[512];
+                    SNPRINTF(udpPipelineBuffer,
+                             sizeof(udpPipelineBuffer),
+                             "udpsrc address=127.0.0.1 port=%u "
+                             "caps=\"application/x-rtp, media=video, encoding-name=H264, payload=96, clock-rate=90000\" ! "
+                             "rtph264depay ! "
+                             "h264parse ! "
+                             "video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! "
+                             "appsink sync=TRUE emit-signals=TRUE name=appsink-video",
+                             gUdpSrcPort);
+
+                    senderPipeline = gst_parse_launch(udpPipelineBuffer, &error);
+                    if (senderPipeline == NULL) {
+                        fprintf(stderr, "[KVS GStreamer Master] Failed to create UDP sender pipeline\n");
+                        goto CleanUp;
+                    }
                     break;
                 }
             }
@@ -269,7 +304,7 @@ PVOID sendGstreamerAudioVideo(PVOID args)
                 }
                 case DEVICE_SOURCE: {
                     senderPipeline = gst_parse_launch(
-                        "autovideosrc ! queue ! videoconvert ! video/x-raw,width=1280,height=720,framerate=25/1 ! "
+                        "avfvideosrc device-index=1 ! queue ! videoconvert ! video/x-raw,width=1280,height=720,framerate=25/1 ! "
                         "x264enc name=sampleVideoEncoder bframes=0 speed-preset=veryfast bitrate=512 byte-stream=TRUE tune=zerolatency ! "
                         "video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! appsink sync=TRUE emit-signals=TRUE "
                         "name=appsink-video autoaudiosrc ! "
@@ -296,6 +331,35 @@ PVOID sendGstreamerAudioVideo(PVOID args)
                     }
                     senderPipeline = gst_parse_launch(rtspPipeLineBuffer, &error);
 
+                    break;
+                }
+                case UDP_SOURCE: {
+                    /*
+                     * Receive RTP H.264 over UDP (video) and RTP Opus over UDP (audio).
+                     *
+                     * Video expects: payload=96 H264 RTP
+                     * Audio expects: payload=111 OPUS RTP (48kHz).
+                     */
+                    CHAR udpPipelineBuffer[RTSP_PIPELINE_MAX_CHAR_COUNT];
+                    SNPRINTF(udpPipelineBuffer,
+                             sizeof(udpPipelineBuffer),
+                             "udpsrc address=127.0.0.1 port=%u "
+                             "caps=\"application/x-rtp, media=video, encoding-name=H264, payload=96, clock-rate=90000\" ! "
+                             "queue ! rtph264depay ! h264parse ! "
+                             "video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! "
+                             "appsink sync=TRUE emit-signals=TRUE name=appsink-video "
+                             "udpsrc address=127.0.0.1 port=%u "
+                             "caps=\"application/x-rtp, media=audio, encoding-name=OPUS, payload=111, clock-rate=48000\" ! "
+                             "queue ! rtpopusdepay ! opusparse ! "
+                             "appsink sync=TRUE emit-signals=TRUE name=appsink-audio",
+                             gUdpSrcPort,
+                             gUdpSrcAudioPort);
+
+                    senderPipeline = gst_parse_launch(udpPipelineBuffer, &error);
+                    if (senderPipeline == NULL) {
+                        fprintf(stderr, "[KVS GStreamer Master] Failed to create UDP A/V sender pipeline\n");
+                        goto CleanUp;
+                    }
                     break;
                 }
             }
@@ -398,6 +462,10 @@ INT32 main(INT32 argc, CHAR* argv[])
 #endif
     pSampleConfiguration->customData = (UINT64) pSampleConfiguration;
     pSampleConfiguration->srcType = DEVICE_SOURCE; // Default to device source (autovideosrc and autoaudiosrc)
+
+    /* Optionally enable GStreamer debugging while we debug UDP pipeline issues */
+    g_setenv("GST_DEBUG", "3", TRUE);
+
     /* Initialize GStreamer */
     gst_init(&argc, &argv);
     DLOGI("[KVS Gstreamer Master] Finished initializing GStreamer and handlers");
@@ -437,6 +505,98 @@ INT32 main(INT32 argc, CHAR* argv[])
             } else {
                 pSampleConfiguration->srcType = RTSP_SOURCE;
                 pSampleConfiguration->rtspUri = argv[4];
+            }
+        } else if (STRCMP(argv[3], "udpsrc") == 0) {
+            DLOGI("[KVS GStreamer Master] Using UDP RTP source in GStreamer");
+            pSampleConfiguration->srcType = UDP_SOURCE;
+
+            /*
+             * Expected usage:
+             *   Video-only:
+             *     ./kvsWebrtcClientMasterGstSample <channel> video-only udpsrc <video_port> <width> <height> <fps>
+             *
+             *   Audio-video:
+             *     ./kvsWebrtcClientMasterGstSample <channel> audio-video udpsrc <video_port> <audio_port> <width> <height> <fps>
+             */
+
+            if (pSampleConfiguration->mediaType == SAMPLE_STREAMING_AUDIO_VIDEO) {
+                // audio-video: argv[4]=video_port argv[5]=audio_port argv[6]=width argv[7]=height argv[8]=fps
+                if (argc > 4) {
+                    UINT64 portVal = 0;
+                    STRTOUI64(argv[4], NULL, 10, &portVal);
+                    if (portVal > 0 && portVal <= 65535) {
+                        gUdpSrcPort = (UINT16) portVal;
+                    }
+                }
+
+                // Default audio port to video_port+2 when not provided.
+                gUdpSrcAudioPort = (UINT16) (gUdpSrcPort + 2);
+                if (argc > 5) {
+                    UINT64 portVal = 0;
+                    STRTOUI64(argv[5], NULL, 10, &portVal);
+                    if (portVal > 0 && portVal <= 65535) {
+                        gUdpSrcAudioPort = (UINT16) portVal;
+                    }
+                }
+
+                if (argc > 6) {
+                    UINT64 widthVal = 0;
+                    STRTOUI64(argv[6], NULL, 10, &widthVal);
+                    if (widthVal > 0) {
+                        gUdpSrcWidth = (UINT32) widthVal;
+                    }
+                }
+                if (argc > 7) {
+                    UINT64 heightVal = 0;
+                    STRTOUI64(argv[7], NULL, 10, &heightVal);
+                    if (heightVal > 0) {
+                        gUdpSrcHeight = (UINT32) heightVal;
+                    }
+                }
+                if (argc > 8) {
+                    UINT64 fpsVal = 0;
+                    STRTOUI64(argv[8], NULL, 10, &fpsVal);
+                    if (fpsVal > 0 && fpsVal < 120) {
+                        gUdpSrcFps = (UINT32) fpsVal;
+                    }
+                }
+
+                DLOGI("[KVS GStreamer Master] UDP source configuration: video_port=%u, audio_port=%u, width=%u, height=%u, fps=%u",
+                      gUdpSrcPort, gUdpSrcAudioPort, gUdpSrcWidth, gUdpSrcHeight, gUdpSrcFps);
+            } else {
+                // video-only: argv[4]=video_port argv[5]=width argv[6]=height argv[7]=fps
+                if (argc > 4) {
+                    UINT64 portVal = 0;
+                    STRTOUI64(argv[4], NULL, 10, &portVal);
+                    if (portVal > 0 && portVal <= 65535) {
+                        gUdpSrcPort = (UINT16) portVal;
+                    }
+                }
+
+                if (argc > 5) {
+                    UINT64 widthVal = 0;
+                    STRTOUI64(argv[5], NULL, 10, &widthVal);
+                    if (widthVal > 0) {
+                        gUdpSrcWidth = (UINT32) widthVal;
+                    }
+                }
+                if (argc > 6) {
+                    UINT64 heightVal = 0;
+                    STRTOUI64(argv[6], NULL, 10, &heightVal);
+                    if (heightVal > 0) {
+                        gUdpSrcHeight = (UINT32) heightVal;
+                    }
+                }
+                if (argc > 7) {
+                    UINT64 fpsVal = 0;
+                    STRTOUI64(argv[7], NULL, 10, &fpsVal);
+                    if (fpsVal > 0 && fpsVal < 120) {
+                        gUdpSrcFps = (UINT32) fpsVal;
+                    }
+                }
+
+                DLOGI("[KVS GStreamer Master] UDP source configuration: port=%u, width=%u, height=%u, fps=%u",
+                      gUdpSrcPort, gUdpSrcWidth, gUdpSrcHeight, gUdpSrcFps);
             }
         } else {
             DLOGI("[KVS Gstreamer Master] Unrecognized source type. Defaulting to device source in GStreamer");
