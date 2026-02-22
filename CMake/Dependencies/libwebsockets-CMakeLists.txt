@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.6.3)
+cmake_minimum_required(VERSION 3.10)
 
 project(libwebsocket-download NONE)
 
@@ -37,6 +37,7 @@ ExternalProject_Add(project_libwebsockets
         -DCMAKE_INSTALL_PREFIX=${OPEN_SRC_INSTALL_PREFIX}
         -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
         -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
         -DDISABLE_WERROR=ON
         -DLWS_WITH_HTTP2=1
         -DLWS_HAVE_HMAC_CTX_new=1
@@ -54,7 +55,7 @@ ExternalProject_Add(project_libwebsockets
         -DLWS_WITH_MBEDTLS=${LWS_WITH_MBEDTLS}
         -DLWS_MBEDTLS_LIBRARIES=${LWS_MBEDTLS_LIBRARIES}
         -DLWS_MBEDTLS_INCLUDE_DIRS=${LWS_MBEDTLS_INCLUDE_DIRS}
-        -DLWS_WITH_MINIMAL_EXAMPLES=1
+        -DLWS_WITH_MINIMAL_EXAMPLES=0
         -DLWS_HAVE_PTHREAD_H=1
         -DLWS_WITH_THREADPOOL=${LWS_WITH_THREADPOOL}
         -DLWS_WITH_ZLIB=0
